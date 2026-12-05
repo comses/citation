@@ -30,6 +30,7 @@ from model_utils import Choices
 
 from . import fields
 from .graphviz.globals import CacheNames
+from .url_validation import fetch_public_url_headers
 from .util import send_markdown_email
 
 logger = logging.getLogger(__name__)
@@ -1337,7 +1338,7 @@ class CodeArchiveUrl(AbstractLogModel):
         )
         try:
             # HEAD requests hang on some URLs so using GET for now
-            response = requests.get(url, timeout=3)
+            response = fetch_public_url_headers(url)
             response.raise_for_status()
             self.add_url_status_log(category, response)
         except requests.exceptions.RequestException as err:
@@ -1401,9 +1402,14 @@ class CodeArchiveUrl(AbstractLogModel):
         Categorize the url depending on the server name into following categories
         CoMSES, Open Source, Platforms, Journal, Personal, Others, and Invalid
         """
-        parsed_url = parse_url(url)
+        try:
+            parsed_url = parse_url(url)
+        except ValueError:
+            return fallback_category
         host = parsed_url.host
-        path = parsed_url.path
+        if not host:
+            return fallback_category
+        path = parsed_url.path or "/"
 
         for pattern in patterns:
             host_matcher = pattern.host_matcher
