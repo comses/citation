@@ -7,6 +7,7 @@ citation is a Django app that tracks bibliometric metadata for publications that
 :caption: Contents:
 
 visualization
+maintenance-backlog
 adr/index
 ```
 

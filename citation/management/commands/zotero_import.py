@@ -3,7 +3,6 @@ import logging
 import re
 from datetime import datetime
 
-import requests
 from citation import models
 from citation.models import (
     Author,
@@ -240,23 +239,7 @@ class Command(BaseCommand):
             article.status = Publication.Status.UNREVIEWED
         else:
             article = self.set_tags(data, article)
-            if not article.code_archive_url:
-                article.status = Publication.Status.REVIEWED
-            else:
-                # if code_archive_url exists, check for validity and set appropriate status
-                try:
-                    response = requests.get(article.code_archive_url)
-                    if response.status_code == 200:
-                        article.status = Publication.Status.REVIEWED
-                    else:
-                        article.status = Publication.Status.REVIEWED
-                except Exception:
-                    logger.exception(
-                        "Error verifying code archive url %s for publication_id %s",
-                        article.code_archive_url,
-                        article.pk,
-                    )
-                    article.status = Publication.Status.REVIEWED
+            article.status = Publication.Status.REVIEWED
         article.save()
         return article
 

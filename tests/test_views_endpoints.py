@@ -8,6 +8,10 @@ from .test_views import PublicationDetailTest
 
 
 class PublicationEndpointTest(PublicationDetailTest):
+    def setUp(self):
+        super().setUp()
+        self.initial_audit_count = AuditCommand.objects.count()
+
     def test_publication_list_get_returns_paginated_json(self):
         self.login("bobsmith", "test")
 
@@ -35,24 +39,66 @@ class PublicationEndpointTest(PublicationDetailTest):
         self.assertEqual(response.status_code, 400)
         self.assertIn("flagged", response.data)
 
-    def test_curator_publication_put_updates_publication_and_audits(self):
-        self.login("bobsmith", "test")
+    def _put_title(self, user, title):
+        self.client.force_login(user)
         data = self._publication_payload()
-        data["title"] = "Updated through endpoint"
-        initial_audit_command_count = AuditCommand.objects.count()
-
-        response = self.client.put(
+        data["title"] = title
+        return self.client.put(
             self._json_url("citation:publication_detail", self.publication.pk),
             data=json.dumps(data),
             content_type="application/json",
         )
 
+    def test_assigned_curator_can_update_publication(self):
+        self.publication.assigned_curator = self.user
+        self.publication.save(update_fields=["assigned_curator"])
+
+        response = self._put_title(self.user, "Updated through endpoint")
+
         self.assertEqual(response.status_code, 200)
         self.publication.refresh_from_db()
         self.assertEqual(self.publication.title, "Updated through endpoint")
-        self.assertEqual(AuditCommand.objects.count(), initial_audit_command_count + 1)
+        self.assertEqual(AuditCommand.objects.count(), self.initial_audit_count + 1)
+        self.assertEqual(AuditCommand.objects.latest("pk").creator, self.user)
+
+    def test_other_authenticated_user_cannot_edit_assigned_publication(self):
+        self.publication.assigned_curator = self.create_user(username="assigned")
+        self.publication.save(update_fields=["assigned_curator"])
+
+        response = self._put_title(self.user, "Unauthorized update")
+
+        self.assertEqual(response.status_code, 403)
+        self.publication.refresh_from_db()
+        self.assertEqual(self.publication.title, "Foo")
+        self.assertEqual(AuditCommand.objects.count(), self.initial_audit_count)
+
+    def test_unassigned_publication_cannot_be_edited_by_ordinary_staff(self):
+        staff = self.create_user(username="staff", is_staff=True)
+
+        response = self._put_title(staff, "Unauthorized update")
+
+        self.assertEqual(response.status_code, 403)
+        self.publication.refresh_from_db()
+        self.assertEqual(self.publication.title, "Foo")
+        self.assertEqual(AuditCommand.objects.count(), self.initial_audit_count)
+
+    def test_administrator_can_edit_assigned_and_unassigned_publications(self):
+        admin = self.create_user(username="admin", is_superuser=True, is_staff=True)
+        for curator, title in ((self.user, "Assigned"), (None, "Unassigned")):
+            with self.subTest(title=title):
+                self.publication.assigned_curator = curator
+                self.publication.save(update_fields=["assigned_curator"])
+
+                response = self._put_title(admin, title)
+
+                self.assertEqual(response.status_code, 200)
+                self.publication.refresh_from_db()
+                self.assertEqual(self.publication.title, title)
+                self.assertEqual(AuditCommand.objects.latest("pk").creator, admin)
 
     def test_curator_publication_put_returns_validation_errors(self):
+        self.publication.assigned_curator = self.user
+        self.publication.save(update_fields=["assigned_curator"])
         self.login("bobsmith", "test")
 
         response = self.client.put(
