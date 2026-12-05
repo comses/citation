@@ -1040,8 +1040,9 @@ class Publication(AbstractLogModel):
         return "{} ({})".format(self.title, self.id)
 
     def is_editable_by(self, user):
-        # eventually consider having permission groups or per-object permissions
-        return self.assigned_curator == user
+        return user.is_authenticated and (
+            user.is_superuser or (user.pk is not None and self.assigned_curator_id == user.pk)
+        )
 
     @property
     def is_archived(self):

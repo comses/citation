@@ -5,10 +5,12 @@ from .util import send_markdown_email
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db import transaction
 from django.http import HttpResponseRedirect
 from django.shortcuts import get_object_or_404, redirect
 from django.utils import timezone
 from rest_framework import status, renderers, generics, views
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from .models import Publication, ModelDocumentation, Note, AuthorCorrespondenceLog
@@ -127,8 +129,11 @@ class CuratorPublicationDetail(LoginRequiredMixin, generics.GenericAPIView):
             template_name="workflow/curator_publication_detail.html",
         )
 
+    @transaction.atomic
     def put(self, request, pk, slug=None, format=None):
-        publication = self.get_object(pk)
+        publication = get_object_or_404(Publication.objects.select_for_update(), pk=pk)
+        if not publication.is_editable_by(request.user):
+            raise PermissionDenied("You do not have permission to edit this publication.")
         # FIXME: need to revisit this if we ever have other Publication Types - Books or Book Chapters may also refer to
         # computational models.
         serializer = PublicationSerializer(publication, data=request.data)
