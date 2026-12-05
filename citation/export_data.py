@@ -65,13 +65,15 @@ FORMULA_PREFIXES = (
 
 
 def neutralize_formula(value):
+    if isinstance(value, models.Model):
+        value = str(value)
     if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
         return "'" + value
     return value
 
 
 def write_csv(df, path):
-    df.map(neutralize_formula).to_csv(path)
+    df.map(neutralize_formula).to_csv(path, lineterminator="\r\n")
 
 
 # Streaming CSV follows Django's documented pseudo-buffer pattern:
@@ -361,7 +363,7 @@ def get_platforms(publications):
     )
     platform_df = (
         pd.DataFrame.from_records(platforms, index="id")
-        .sort_values("count", ascending=False)
+        .sort_values(["count", "id"], ascending=[False, True])
         .rename(columns={"name": "raw_name"})
     )
     platform_df["name"] = "Platform (" + platform_df["raw_name"].map(str) + ")"
@@ -388,7 +390,7 @@ def get_sponsors(publications):
     )
     sponsor_df = (
         pd.DataFrame.from_records(sponsors, index="id")
-        .sort_values("count", ascending=False)
+        .sort_values(["count", "id"], ascending=[False, True])
         .rename(columns={"name": "raw_name"})
     )
     sponsor_df["name"] = sponsor_df["raw_name"]

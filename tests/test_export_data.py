@@ -220,6 +220,14 @@ class PublicationCSVExporterTests(TestCase):
         self.assertEqual(rows[0], ["title", "platforms", "'" + formula])
         self.assertEqual(rows[1], ["Model = 1 - 2", "'" + formula, "True"])
 
+    def test_neutralizes_related_model_display_text(self):
+        self.container.name = "=Journal"
+        self.container.save()
+
+        rows = self.export_rows(PublicationCSVExporter(attributes=["container"]))
+
+        self.assertEqual(rows, [["container"], ["'=Journal"]])
+
     def test_publication_without_authors_exports_an_empty_cell(self):
         PublicationAuthors.objects.filter(publication=self.publication).delete()
 
@@ -249,7 +257,7 @@ class ResearchExportTests(TestCase):
         user = User.objects.create_user(username="research-export-user")
         container = Container.objects.create(name="Research Journal")
         self.publication = Publication.objects.create(
-            title="Exported publication",
+            title="Exported\rpublication",
             date_published_text="2019",
             status=Publication.Status.REVIEWED,
             container=container,
@@ -322,12 +330,17 @@ class ResearchExportTests(TestCase):
         exported = publications.loc[self.publication.pk]
         self.assertEqual(exported["code_archival_status"], "ARCHIVED")
         self.assertEqual(exported["year_published"], 2019)
+        self.assertEqual(len(publications), 2)
+        self.assertEqual(exported["title"], self.publication.title)
         self.assertEqual(exported["Documentation (ODD)"], 1)
         self.assertEqual(exported["Platform Other"], 1)
         self.assertEqual(exported["Sponsor Other"], 1)
-        self.assertEqual(
-            sum(column.startswith("Platform (") for column in publications.columns), 50
-        )
+        for category in ("Platform", "Sponsor"):
+            with self.subTest(category=category):
+                self.assertEqual(
+                    {col for col in publications if col.startswith(f"{category} (")},
+                    {f"{category} ({category} {i:02d})" for i in range(50)},
+                )
 
     def test_export_neutralizes_spreadsheet_formulas(self):
         formula = '=HYPERLINK("https://example.com")'
