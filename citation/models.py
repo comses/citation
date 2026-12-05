@@ -86,13 +86,29 @@ def make_versioned_payload(instance, changes: Dict):
     for column_name, new_raw_value in changes.items():
         field = instance._meta.get_field(column_name)
         old_raw_value = getattr(instance, column_name)
-        old_value = json_serialize(field.get_internal_type(), old_raw_value)
-        new_value = json_serialize(field.get_internal_type(), new_raw_value)
+        old_value = (
+            json_serialize(field.get_internal_type(), old_raw_value)
+            if old_raw_value is not None
+            else None
+        )
+        new_value = (
+            json_serialize(field.get_internal_type(), new_raw_value)
+            if new_raw_value is not None
+            else None
+        )
         if new_value != old_value:
             data[field.name] = {"old": old_value, "new": new_value}
             if field.many_to_one and field.related_model != User:
-                old_label = getattr(instance, field.name).get_message()
-                new_label = field.related_model.objects.get(id=new_value).get_message()
+                old_label = (
+                    getattr(instance, field.name).get_message()
+                    if old_raw_value is not None
+                    else None
+                )
+                new_label = (
+                    field.related_model.objects.get(pk=new_value).get_message()
+                    if new_raw_value is not None
+                    else None
+                )
                 labels[field.name] = {"old": old_label, "new": new_label}
 
     # this is to ensure that if changes occur we have at least one label
@@ -103,6 +119,17 @@ def make_versioned_payload(instance, changes: Dict):
     else:
         payload = None
     return payload
+
+
+def stored_update_payload(before, after, fields):
+    # Compare database values, including normalized foreign keys and model-derived fields.
+    values = {
+        field.attname: getattr(after, field.attname)
+        for field in after._meta.concrete_fields
+        if (not getattr(field, "auto_now", False) or field.name in fields)
+        and getattr(before, field.attname) != getattr(after, field.attname)
+    }
+    return make_versioned_payload(before, values)
 
 
 class LogManager(models.Manager):
@@ -155,13 +182,21 @@ class LogManager(models.Manager):
 
 
 class LogQuerySet(models.QuerySet):
+    def _locked_targets(self):
+        # Lock base rows in a consistent order, including for joined or distinct selections.
+        rows = self.model._base_manager.filter(pk__in=self.values("pk"))
+        locked = {row.pk: row for row in rows.order_by("pk").select_for_update()}
+        # A lock wait may have made an original candidate ineligible.
+        matching = self.filter(pk__in=locked).values_list("pk", flat=True)
+        return {pk: locked[pk] for pk in matching}
+
     def log_delete(self, audit_command: "AuditCommand"):
         """Batch delete and record one audit command."""
         with transaction.atomic():
-            instances = self.all()
+            instances = self._locked_targets()
             audit_command.save_once()
             auditlogs = []
-            for instance in instances:
+            for instance in instances.values():
                 payload = make_payload(instance)
                 if payload:
                     auditlogs.append(
@@ -175,29 +210,41 @@ class LogQuerySet(models.QuerySet):
                     )
 
             AuditLog.objects.bulk_create(auditlogs)
-            instances.delete()
+            self.model._base_manager.filter(pk__in=instances).delete()
 
     def log_update(self, audit_command: "AuditCommand", **kwargs):
         """Batch update and record one audit command."""
-        auditlogs = []
+        if "pk" in kwargs or self.model._meta.pk.attname in kwargs:
+            raise ValueError("An audited update cannot change row identity")
         with transaction.atomic():
-            instances = self.all()
+            before = self._locked_targets()
             audit_command.save_once()
-            for instance in instances:
-                versioned_payload = make_versioned_payload(instance, kwargs)
-                if versioned_payload:
+            targets = self.model._base_manager.filter(pk__in=before)
+            targets.update(**kwargs)
+            after = list(targets)
+            if self.model is Publication and {
+                "date_published_text",
+                "year_published",
+            }.intersection(kwargs):
+                # QuerySet.update bypasses Publication.save's year derivation.
+                for row in after:
+                    row.year_published = row._extract_year_published()
+                targets.bulk_update(after, ["year_published"])
+
+            auditlogs = []
+            for row in after:
+                payload = stored_update_payload(before[row.pk], row, kwargs)
+                if payload:
                     auditlogs.append(
                         AuditLog(
                             action="UPDATE",
-                            row_id=instance.id,
-                            table=instance._meta.model_name,
-                            payload=versioned_payload,
+                            row_id=row.pk,
+                            table=row._meta.model_name,
+                            payload=payload,
                             audit_command=audit_command,
                         )
                     )
-
             AuditLog.objects.bulk_create(auditlogs)
-            instances.update(**kwargs)
 
 
 class AbstractLogModel(models.Model):
@@ -226,20 +273,32 @@ class AbstractLogModel(models.Model):
 
     def log_update(self, audit_command: "AuditCommand", **kwargs):
         with transaction.atomic():
-            payload = make_versioned_payload(self, kwargs)
-            row_id = self.id
-            if payload:
-                audit_command.save_once()
-                AuditLog.objects.create(
-                    action="UPDATE",
-                    row_id=row_id,
-                    table=self._meta.model_name,
-                    payload=payload,
-                    audit_command=audit_command,
+            self.refresh_from_db(
+                from_queryset=type(self)._base_manager.select_for_update(),
+                fields=[field.attname for field in self._meta.concrete_fields],
+            )
+            if any(getattr(self, name) != value for name, value in kwargs.items()):
+                before = copy.copy(self)
+                for name, value in kwargs.items():
+                    setattr(self, name, value)
+                update_fields = set(kwargs)
+                update_fields.update(
+                    field.name
+                    for field in self._meta.concrete_fields
+                    if getattr(field, "auto_now", False)
                 )
-                for column in kwargs:
-                    setattr(self, column, kwargs[column])
-                self.save()
+                self.save(update_fields=update_fields)
+                self.refresh_from_db()
+                payload = stored_update_payload(before, self, kwargs)
+                if payload:
+                    audit_command.save_once()
+                    AuditLog.objects.create(
+                        action="UPDATE",
+                        row_id=self.pk,
+                        table=self._meta.model_name,
+                        payload=payload,
+                        audit_command=audit_command,
+                    )
             return self
 
     objects = LogManager.from_queryset(LogQuerySet)()
@@ -1135,6 +1194,9 @@ class Publication(AbstractLogModel):
 
     def save(self, *args, **kwargs):
         self.year_published = self._extract_year_published()
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None and "date_published_text" in update_fields:
+            kwargs["update_fields"] = {*update_fields, "year_published"}
         super().save(*args, **kwargs)
 
     @property
