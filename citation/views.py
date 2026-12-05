@@ -110,16 +110,19 @@ class CuratorPublicationDetail(LoginRequiredMixin, generics.GenericAPIView):
         model_documentation_serializer = ModelDocumentationSerializer(
             ModelDocumentation.objects.all(), many=True
         )
+        documentation = {
+            "model_documentation_categories": ModelDocumentation.CATEGORIES,
+            "model_documentation_list": model_documentation_serializer.data,
+        }
+        if request.accepted_renderer.format == "json":
+            documentation = {
+                f"{key}_json": dumps(value) for key, value in documentation.items()
+            }
         return Response(
             {
                 "json": dumps(serializer.data),
                 "pk": pk,
-                "model_documentation_categories_json": dumps(
-                    ModelDocumentation.CATEGORIES
-                ),
-                "model_documentation_list_json": dumps(
-                    model_documentation_serializer.data
-                ),
+                **documentation,
             },
             template_name="workflow/curator_publication_detail.html",
         )
