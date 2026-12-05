@@ -3,6 +3,7 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
+from django.db.models.deletion import ProtectedError
 from django.test import TestCase
 from django.utils import timezone
 
@@ -362,20 +363,92 @@ class TestMergers(TestCase):
         merge_group.merge(self.audit_command)
         self.assertEqual(models.Publication.objects.count(), 1)
 
-    def test_authoritative_author_merge_outside_publications(self):
-        """Authors referencing publications outside their merge group is permitted"""
-        all_publications = list(models.Publication.objects.all())
-        publication = self.object_graph.publications[0]
-        publication.id = None
-        publication.save()
-
-        author = self.object_graph.authors[0]
-        models.PublicationAuthors.objects.create(publication=publication, author=author)
-
-        pmg = merger.PublicationMergeGroup(
-            final=all_publications[0], others=set(all_publications[1:])
+    def test_publication_merge_preserves_surviving_authorship_and_provenance(self):
+        final = self.object_graph.publications[0]
+        duplicate = self.object_graph_copy.publications[0]
+        outside = models.Publication.objects.create(
+            title="Outside the merge", container=final.container, added_by=self.user
         )
-        self.assertTrue(pmg.is_valid())
+        final_link = self.object_graph.publication_authors[0]
+        final_link.role = models.PublicationAuthors.RoleChoices.EDITOR
+        final_link.corresponding_author = True
+        final_link.save()
+        shared_author = self.object_graph_copy.authors[0]
+        outside_link = models.PublicationAuthors.objects.create(
+            publication=outside,
+            author=shared_author,
+            role=models.PublicationAuthors.RoleChoices.CONTRIBUTOR,
+        )
+        expected_links = list(
+            models.PublicationAuthors.objects.filter(
+                pk__in=[final_link.pk, outside_link.pk]
+            )
+            .order_by("pk")
+            .values()
+        )
+        raw_authors = list(models.RawAuthors.objects.order_by("pk").values())
+
+        group = merger.PublicationMergeGroup(final, {duplicate})
+        self.assertTrue(group.is_valid())
+        group.merge(self.audit_command)
+
+        self.assertFalse(models.Publication.objects.filter(pk=duplicate.pk).exists())
+        self.assertEqual(
+            list(models.PublicationAuthors.objects.order_by("pk").values()), expected_links
+        )
+        self.assertEqual(
+            list(models.RawAuthors.objects.order_by("pk").values()), raw_authors
+        )
+
+    def merge_state(self):
+        tables = (
+            models.Publication,
+            models.PublicationAuthors,
+            models.PublicationCitations,
+            models.Author,
+            models.AuthorAlias,
+            models.Container,
+            models.ContainerAlias,
+            models.Raw,
+            models.RawAuthors,
+            models.AuthorCorrespondenceLog,
+            models.AuditCommand,
+            models.AuditLog,
+        )
+        return {table: list(table.objects.order_by("pk").values()) for table in tables}
+
+    def test_late_publication_merge_failure_rolls_back_data_and_audit(self):
+        final = self.object_graph.publications[0]
+        duplicate = self.object_graph_copy.publications[0]
+        correspondence = models.AuthorCorrespondenceLog.objects.create(
+            curator=self.user, publication=duplicate, status="NOT_AVAILABLE"
+        )
+        group = merger.PublicationMergeGroup(final, {duplicate})
+        self.assertTrue(group.is_valid())
+        before = self.merge_state()
+        command = models.AuditCommand(creator=self.user, action="MERGE")
+
+        with self.assertRaises(ProtectedError) as error:
+            group.merge(command)
+
+        self.assertIn(correspondence, error.exception.protected_objects)
+        self.assertEqual(self.merge_state(), before)
+
+    def test_standalone_container_merge_rolls_back_data_and_audit(self):
+        final = self.object_graph.containers[0]
+        duplicate = self.object_graph_copy.containers[0]
+        group = merger.ContainerMergeGroup(final, {duplicate})
+        self.assertTrue(group.is_valid())
+        before = self.merge_state()
+        command = models.AuditCommand(creator=self.user, action="MERGE")
+
+        with mock.patch.object(
+            final, "log_update", side_effect=RuntimeError("final update failed")
+        ):
+            with self.assertRaisesMessage(RuntimeError, "final update failed"):
+                group.merge(command)
+
+        self.assertEqual(self.merge_state(), before)
 
     def test_authoritative_author_merge_no_outside_publications(self):
         """Authors not referencing publications outside their merge group should be ok"""

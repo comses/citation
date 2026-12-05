@@ -3,6 +3,7 @@ import textwrap
 from collections import defaultdict
 from typing import List, Set
 
+from django.db import transaction
 from django.db.models import Q, Count
 
 from citation import models
@@ -12,29 +13,6 @@ logger = logging.getLogger(__name__)
 
 class MergeError(ValueError):
     pass
-
-
-class AuthoritativeAuthorValidationMessage:
-    def __init__(self, additional, all):
-        self.additional = additional
-        self.all = all
-
-    @staticmethod
-    def _str_items(items):
-        return "\n".join([" - " + str(item) for item in items])
-
-    def __str__(self):
-        template = textwrap.dedent(
-            """
-            Publications related to authors not in merge group:
-            {}
-
-            All publications:
-            {}"""
-        )
-        return template.format(
-            self._str_items(self.additional), self._str_items(self.all)
-        )
 
 
 class AuthoritativeCodeArchiveUrlMergeGroupSet:
@@ -67,12 +45,7 @@ class AuthoritativeCodeArchiveUrlMergeGroupSet:
 
 
 class AuthoritativeAuthorMergeGroupSet:
-    """
-    Merge authors assuming no final publication author set is authoritative
-
-    This avoids the issue of having to match authors between publications
-    which is a hard problem.
-    """
+    """Keep the authoritative publication's authors and the original raw author records."""
 
     def __init__(self, final, others):
         """
@@ -98,29 +71,8 @@ class AuthoritativeAuthorMergeGroupSet:
         assert not self._is_valid
         return self._errors
 
-    def _check_outside_publications(self):
-        all_publications = set(other for other in self.others)
-        all_publications.add(self.final)
-
-        outside_merge_group = set()
-
-        for publication in all_publications:
-            for author in publication.creators.all():
-                author_publications = set(author.publications.all())
-                if not all_publications.issuperset(author_publications):
-                    outside_merge_group.update(
-                        author_publications.difference(all_publications)
-                    )
-
-        self._errors = AuthoritativeAuthorValidationMessage(
-            additional=outside_merge_group, all=all_publications
-        )
-
     def is_valid(self):
-        """Ensure that authors do not point to any publications outside of the merge group"""
-        if hasattr(self, "_is_valid"):
-            return self._is_valid
-
+        """Shared authors are valid because only discarded publication links are removed."""
         self._is_valid = True
         return self._is_valid
 
@@ -129,18 +81,9 @@ class AuthoritativeAuthorMergeGroupSet:
         if not force:
             assert self._is_valid
 
-        all_publications = set(other for other in self.others)
-        all_publications.add(self.final)
-
-        for publication in all_publications:
-            for author in publication.creators.all():
-                if author.publications.count() == 1:
-                    author.author_aliases.all().log_delete(audit_command=audit_command)
-                    author.log_delete(audit_command=audit_command)
-                else:
-                    models.PublicationAuthors.objects.filter(author=author).log_delete(
-                        audit_command=audit_command
-                    )
+        models.PublicationAuthors.objects.filter(publication__in=self.others).log_delete(
+            audit_command=audit_command
+        )
 
 
 class AuthorMergeGroup:
@@ -327,6 +270,7 @@ class ContainerMergeGroup:
         assert not self._is_valid
         return self._errors
 
+    @transaction.atomic
     def merge(self, audit_command: models.AuditCommand, force=False):
         assert hasattr(self, "_is_valid")
         if not force:
@@ -743,6 +687,7 @@ class PublicationMergeGroup:
 
         return self._errors
 
+    @transaction.atomic
     def merge(self, audit_command: models.AuditCommand, force=False):
         """
         Merge publications into one final publication
