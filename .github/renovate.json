@@ -1,0 +1,49 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "timezone": "America/Phoenix",
+  "schedule": ["* 0-5 * * 1"],
+  "enabledManagers": ["pep621"],
+  "automerge": false,
+  "packageRules": [
+    {
+      "matchDatasources": ["pypi"],
+      "minimumReleaseAge": "3 days"
+    },
+    {
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["pyproject.toml"],
+      "matchDepTypes": ["project.dependencies"],
+      "matchUpdateTypes": ["patch"],
+      "matchCurrentVersion": ">=1.0.0",
+      "groupName": "Citation Python runtime patches"
+    },
+    {
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["pyproject.toml"],
+      "matchDepTypes": ["dependency-groups"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "matchCurrentVersion": ">=1.0.0",
+      "groupName": "Citation Python development dependencies"
+    },
+    {
+      "description": "Review dependencies shared by Catalog and Citation individually",
+      "matchManagers": ["pep621"],
+      "matchFileNames": ["pyproject.toml"],
+      "matchPackageNames": [
+        "coverage",
+        "coveralls",
+        "django",
+        "django-extensions",
+        "django-model-utils",
+        "djangorestframework",
+        "invoke",
+        "ipython",
+        "pandas",
+        "psycopg2-binary",
+        "requests",
+        "ruff"
+      ],
+      "groupName": null
+    }
+  ]
+}
